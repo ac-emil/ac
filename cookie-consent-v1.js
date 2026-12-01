@@ -6,16 +6,16 @@
  * Integrates:
  * 1. Geo-IP Country Detection & Blocking (GeoJS + 12h cookie cache + retries)
  * 2. Vanilla JavaScript Cookie Consent Manager (Banner, Modal, Preferences, GPC)
+ *    - Analytics: opt-out by default (configurable via CONFIG.analyticsDefaultGranted)
+ *    - Marketing: opt-in by default (and disabled when GPC is active)
  * 3. Google Consent Mode v2 & dataLayer Integration
  * 4. Dual Script Selector Support:
- *    - <script type="text/plain" data-consent="marketing|analytics">
+ *    - <script type="text/plain" data-consent="functional|analytics|marketing">
  *    - <script type="ac-code"> (legacy Aesthetic Conversion tracking tag)
  * ============================================================================
  */
 (function () {
     "use strict";
-
-    console.log("[Cookie Consent + GeoBlock] Script execution started");
 
     // ========================================================================
     // 1. CONFIGURATION: Customize Blocked Countries & Settings Here
@@ -25,6 +25,11 @@
         // Add or remove country codes as needed (e.g. "US", "GB", "DE", etc.)
         // blockedCountries: ["CN", "RU", "IN", "PK", "BD", "BR", "SG"],
         blockedCountries: ["CN", "RU", "SG"],
+
+        // Analytics consent model:
+        // true  = opt-out (enabled by default until the user opts out or country is blocked)
+        // false = opt-in  (disabled until the user explicitly accepts)
+        analyticsDefaultGranted: true,
 
         // GeoJS endpoint for IP-to-country lookup
         geoApiUrl: "https://get.geojs.io/v1/ip/country.json",
@@ -51,12 +56,16 @@
         defaultAcCategory: "marketing",
 
         // Set to true if you want to completely hide the banner in blocked countries
-        hideBannerForBlockedCountries: false
+        hideBannerForBlockedCountries: false,
+
+        // Set to true (or append ?cookie_debug=1 to the URL) to enable verbose console logs
+        debug: false
     };
 
     // ========================================================================
-    // 2. STATE VARIABLES
+    // 2. STATE VARIABLES & LOGGING
     // ========================================================================
+    var debugEnabled = CONFIG.debug || isDebugQueryEnabled();
     var root;
     var banner;
     var modal;
@@ -73,30 +82,140 @@
     // Geo-IP State
     var detectedCountry = null;
     var isGeoBlocked = false;
+    var geoResolved = false;
     var resolveGeoPromise;
     var geoResolvedPromise = new Promise(function (resolve) {
         resolveGeoPromise = resolve;
     });
 
+    // Consent Mode & Script Activation Guards
+    var gtagDefaultInitialized = false;
+    var lastGtagStateKey = null;
+    var hasGrantedOrActivated = {
+        analytics: false,
+        marketing: false
+    };
+    var isActivatingScripts = false;
+    var pendingScriptActivation = false;
+
+    function isDebugQueryEnabled() {
+        try {
+            return typeof window !== "undefined" &&
+                window.location &&
+                typeof window.location.search === "string" &&
+                /(?:^|[?&])cookie_debug=1(?:&|$)/.test(window.location.search);
+        } catch (error) {
+            return false;
+        }
+    }
+
+    function logInfo() {
+        if (debugEnabled && typeof console !== "undefined" && typeof console.info === "function") {
+            console.info.apply(console, arguments);
+        }
+    }
+
+    function logWarn() {
+        if (debugEnabled && typeof console !== "undefined" && typeof console.warn === "function") {
+            console.warn.apply(console, arguments);
+        }
+    }
+
+    logInfo("[Cookie Consent + GeoBlock] Script execution started");
+
     // ========================================================================
     // 3. COOKIE & STORAGE HELPERS
     // ========================================================================
+    function getSecureCookieSuffix() {
+        try {
+            return window.location && window.location.protocol === "https:" ? "; Secure" : "";
+        } catch (error) {
+            return "";
+        }
+    }
+
     function setCookie(name, value, hours) {
-        var expires = new Date(Date.now() + hours * 3600000).toUTCString();
-        document.cookie = encodeURIComponent(name) + "=" + encodeURIComponent(value) +
-            "; expires=" + expires + "; path=/; SameSite=Lax";
+        try {
+            var expires = new Date(Date.now() + hours * 3600000).toUTCString();
+            document.cookie = encodeURIComponent(name) + "=" + encodeURIComponent(value) +
+                "; expires=" + expires + "; path=/; SameSite=Lax" + getSecureCookieSuffix();
+        } catch (error) {
+            // Ignore cookie write failures in restricted environments
+        }
+    }
+
+    function deleteCookie(name) {
+        try {
+            var encoded = encodeURIComponent(name);
+            var secure = getSecureCookieSuffix();
+            document.cookie = encoded + "=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/; SameSite=Lax" + secure;
+            document.cookie = encoded + "=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;";
+        } catch (error) {
+            // Ignore cookie deletion failures
+        }
     }
 
     function getCookie(name) {
-        var pattern = "(?:^|; )" + encodeURIComponent(name).replace(/[-.+*]/g, "\\$&") + "=([^;]*)";
-        var match = document.cookie.match(new RegExp(pattern));
-        return match ? decodeURIComponent(match[1]) : null;
+        try {
+            var pattern = "(?:^|; )" + encodeURIComponent(name).replace(/[-.+*]/g, "\\$&") + "=([^;]*)";
+            var match = document.cookie.match(new RegExp(pattern));
+            return match ? decodeURIComponent(match[1]) : null;
+        } catch (error) {
+            return null;
+        }
+    }
+
+    function clearAnalyticsCookies() {
+        try {
+            var cookieString = document.cookie || "";
+            if (!cookieString) return;
+
+            var parts = cookieString.split(";");
+            var names = [];
+
+            for (var i = 0; i < parts.length; i++) {
+                var eqIndex = parts[i].indexOf("=");
+                var rawName = (eqIndex > -1 ? parts[i].slice(0, eqIndex) : parts[i]).trim();
+                if (
+                    rawName === "_ga" ||
+                    rawName === "_gid" ||
+                    rawName === "_gat" ||
+                    rawName.indexOf("_ga_") === 0 ||
+                    rawName.indexOf("_gat_") === 0
+                ) {
+                    names.push(rawName);
+                }
+            }
+
+            if (!names.length) return;
+
+            var hostParts = (window.location && window.location.hostname ? window.location.hostname : "").split(".");
+            var domains = [""];
+            for (var d = 0; d < hostParts.length - 1; d++) {
+                var candidate = hostParts.slice(d).join(".");
+                domains.push(candidate);
+                domains.push("." + candidate);
+            }
+
+            var secure = getSecureCookieSuffix();
+            for (var n = 0; n < names.length; n++) {
+                for (var j = 0; j < domains.length; j++) {
+                    var domainAttr = domains[j] ? "; domain=" + domains[j] : "";
+                    document.cookie = names[n] + "=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/" + domainAttr + "; SameSite=Lax" + secure;
+                    document.cookie = names[n] + "=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/" + domainAttr;
+                }
+            }
+
+            logInfo("[Cookie Consent] Cleared analytics cookies:", names);
+        } catch (error) {
+            // Ignore cookie cleanup failures
+        }
     }
 
     function createDefaultConsent() {
         return {
             functional: true,
-            analytics: false,
+            analytics: CONFIG.analyticsDefaultGranted === true,
             marketing: false
         };
     }
@@ -118,6 +237,17 @@
             value === "personalisation"
         ) {
             return "marketing";
+        }
+        return "unknown";
+    }
+
+    function getScriptCategory(script) {
+        var explicitCategory = script.getAttribute("data-consent");
+        if (explicitCategory !== null && explicitCategory.trim() !== "") {
+            return explicitCategory;
+        }
+        if (script.getAttribute("type") === "ac-code") {
+            return CONFIG.defaultAcCategory;
         }
         return "unknown";
     }
@@ -182,22 +312,39 @@
     // ========================================================================
     // 4. GEO-IP & COUNTRY LOOKUP
     // ========================================================================
+    function isValidCountryCode(code) {
+        return typeof code === "string" && /^[A-Z]{2}$/.test(code);
+    }
+
     function checkIsCountryBlocked(countryCode) {
-        if (!countryCode || countryCode === "UNKNOWN") {
+        if (!isValidCountryCode(countryCode)) {
             return CONFIG.blockOnGeoError;
         }
-        return CONFIG.blockedCountries.indexOf(countryCode.toUpperCase()) !== -1;
+        return CONFIG.blockedCountries.indexOf(countryCode) !== -1;
     }
 
     function fetchWithTimeout(url, timeoutMs) {
         return new Promise(function (resolve, reject) {
             var didTimeout = false;
+            var controller = typeof AbortController === "function" ? new AbortController() : null;
             var timer = setTimeout(function () {
                 didTimeout = true;
+                if (controller) {
+                    try {
+                        controller.abort();
+                    } catch (e) {
+                        // Ignore abort errors
+                    }
+                }
                 reject(new Error("Geo API request timed out after " + timeoutMs + "ms"));
             }, timeoutMs);
 
-            fetch(url, { headers: { Accept: "application/json" } })
+            var fetchOptions = { headers: { Accept: "application/json" } };
+            if (controller) {
+                fetchOptions.signal = controller.signal;
+            }
+
+            fetch(url, fetchOptions)
                 .then(function (response) {
                     clearTimeout(timer);
                     if (!didTimeout) resolve(response);
@@ -210,25 +357,23 @@
     }
 
     async function fetchCountryWithRetry() {
-        var cached = getCookie(CONFIG.geoCookieName);
-        if (cached) {
-            console.info("[Geo] Using cached country from cookie:", cached);
-            return cached.toUpperCase();
-        }
-
         var attempt = 0;
         while (attempt < CONFIG.geoMaxRetries) {
             try {
                 var response = await fetchWithTimeout(CONFIG.geoApiUrl, CONFIG.geoTimeoutMs);
                 if (response.ok) {
                     var data = await response.json();
-                    var country = (data.country || "UNKNOWN").toUpperCase();
-                    setCookie(CONFIG.geoCookieName, country, CONFIG.geoCacheHours);
-                    console.info("[Geo] Fetched country from GeoJS:", country);
-                    return country;
+                    var rawCountry = data && typeof data.country === "string" ? data.country.trim().toUpperCase() : "";
+                    if (isValidCountryCode(rawCountry)) {
+                        setCookie(CONFIG.geoCookieName, rawCountry, CONFIG.geoCacheHours);
+                        logInfo("[Geo] Fetched country from GeoJS:", rawCountry);
+                        return rawCountry;
+                    }
+                    logWarn("[Geo] GeoJS returned non-ISO country value:", data && data.country);
+                    return "UNKNOWN";
                 }
             } catch (err) {
-                console.warn("[Geo] Geo API attempt " + (attempt + 1) + " failed:", err.message || err);
+                logWarn("[Geo] Geo API attempt " + (attempt + 1) + " failed:", err && err.message ? err.message : err);
             }
 
             attempt++;
@@ -239,17 +384,19 @@
             }
         }
 
-        console.warn("[Geo] Geo API unavailable after " + CONFIG.geoMaxRetries + " attempts. Fallback to UNKNOWN.");
+        logWarn("[Geo] Geo API unavailable after " + CONFIG.geoMaxRetries + " attempts. Fallback to UNKNOWN.");
         return "UNKNOWN";
     }
 
     async function initializeGeo() {
-        // Fast-path: Check cookie immediately
+        // Fast-path: Check cookie immediately (synchronous resolution)
         var fastCached = getCookie(CONFIG.geoCookieName);
-        if (fastCached) {
-            detectedCountry = fastCached.toUpperCase();
+        var normalizedCached = fastCached ? fastCached.trim().toUpperCase() : "";
+        if (isValidCountryCode(normalizedCached)) {
+            detectedCountry = normalizedCached;
             isGeoBlocked = checkIsCountryBlocked(detectedCountry);
-            console.info("[Geo] Immediate fast-path: Country=" + detectedCountry + ", Blocked=" + isGeoBlocked);
+            geoResolved = true;
+            logInfo("[Geo] Immediate fast-path: Country=" + detectedCountry + ", Blocked=" + isGeoBlocked);
             resolveGeoPromise({ country: detectedCountry, blocked: isGeoBlocked });
             return;
         }
@@ -264,27 +411,106 @@
             isGeoBlocked = CONFIG.blockOnGeoError;
         }
 
-        console.info("[Geo] Country resolved: Country=" + detectedCountry + ", Blocked=" + isGeoBlocked);
+        geoResolved = true;
+        logInfo("[Geo] Country resolved: Country=" + detectedCountry + ", Blocked=" + isGeoBlocked);
+
+        // Sync Consent Mode v2 now that Geo-IP is resolved
+        updateGtagConsent(currentConsent);
+        syncPreferenceInputs();
         resolveGeoPromise({ country: detectedCountry, blocked: isGeoBlocked });
     }
 
     // ========================================================================
     // 5. GOOGLE CONSENT MODE v2
     // ========================================================================
-    function updateGtagConsent(consent) {
+    function ensureGtag() {
         window.dataLayer = window.dataLayer || [];
         if (typeof window.gtag !== "function") {
             window.gtag = function () {
                 window.dataLayer.push(arguments);
             };
         }
+    }
 
-        // If user is from a blocked country, force all tracking states to denied
-        var allowMarketing = !isGeoBlocked && !gpcActive && consent && consent.marketing === true;
-        var allowAnalytics = !isGeoBlocked && consent && consent.analytics === true;
+    function hasExistingGtagConsentDefault() {
+        if (!Array.isArray(window.dataLayer)) return false;
+        for (var i = 0; i < window.dataLayer.length; i++) {
+            var entry = window.dataLayer[i];
+            if (entry && entry[0] === "consent" && entry[1] === "default") {
+                return true;
+            }
+        }
+        return false;
+    }
 
-        var marketingState = allowMarketing ? "granted" : "denied";
-        var analyticsState = allowAnalytics ? "granted" : "denied";
+    function getEffectiveFlags(consent) {
+        var allowAnalytics = geoResolved && !isGeoBlocked && Boolean(consent && consent.analytics === true);
+        var allowMarketing = geoResolved && !isGeoBlocked && !gpcActive && Boolean(consent && consent.marketing === true);
+        return {
+            analytics: allowAnalytics,
+            marketing: allowMarketing
+        };
+    }
+
+    function initGtagConsentDefault(consent) {
+        if (gtagDefaultInitialized) return;
+        gtagDefaultInitialized = true;
+
+        ensureGtag();
+
+        // Respect any inline gtag('consent', 'default', ...) already set in <head>
+        if (!hasExistingGtagConsentDefault()) {
+            if (geoResolved) {
+                var flags = getEffectiveFlags(consent);
+                var marketingState = flags.marketing ? "granted" : "denied";
+                var analyticsState = flags.analytics ? "granted" : "denied";
+
+                window.gtag("consent", "default", {
+                    ad_storage: marketingState,
+                    ad_user_data: marketingState,
+                    ad_personalization: marketingState,
+                    analytics_storage: analyticsState
+                });
+
+                if (flags.analytics) hasGrantedOrActivated.analytics = true;
+                if (flags.marketing) hasGrantedOrActivated.marketing = true;
+            } else {
+                // Geo-IP is still resolving: deny by default and let Google tags wait for update
+                window.gtag("consent", "default", {
+                    ad_storage: "denied",
+                    ad_user_data: "denied",
+                    ad_personalization: "denied",
+                    analytics_storage: "denied",
+                    wait_for_update: CONFIG.geoTimeoutMs
+                });
+            }
+        }
+
+        // If Geo-IP already resolved synchronously via cookie, push initial consent state now
+        if (geoResolved) {
+            updateGtagConsent(consent);
+        }
+    }
+
+    function updateGtagConsent(consent, forcePush) {
+        // Wait until Geo-IP resolves before granting or pushing consent_update
+        if (!geoResolved) {
+            return;
+        }
+
+        ensureGtag();
+
+        var flags = getEffectiveFlags(consent);
+        var country = detectedCountry || "UNKNOWN";
+        var stateKey = [flags.analytics, flags.marketing, country, isGeoBlocked].join("|");
+
+        if (!forcePush && stateKey === lastGtagStateKey) {
+            return;
+        }
+        lastGtagStateKey = stateKey;
+
+        var marketingState = flags.marketing ? "granted" : "denied";
+        var analyticsState = flags.analytics ? "granted" : "denied";
 
         window.gtag("consent", "update", {
             ad_storage: marketingState,
@@ -293,12 +519,15 @@
             analytics_storage: analyticsState
         });
 
+        if (flags.analytics) hasGrantedOrActivated.analytics = true;
+        if (flags.marketing) hasGrantedOrActivated.marketing = true;
+
         window.dataLayer.push({
             event: "cookie_consent_update",
             consent_functional: true,
-            consent_analytics: allowAnalytics,
-            consent_marketing: allowMarketing,
-            user_country: detectedCountry || "UNKNOWN",
+            consent_analytics: flags.analytics,
+            consent_marketing: flags.marketing,
+            user_country: country,
             geo_blocked: isGeoBlocked
         });
     }
@@ -309,14 +538,19 @@
     function consentAllows(category, consent) {
         var normalized = normalizeCategory(category);
         if (normalized === "functional") return true;
-        if (normalized === "analytics") return consent.analytics === true;
-        if (normalized === "marketing") return !gpcActive && consent.marketing === true;
+        if (isGeoBlocked) return false;
+        if (normalized === "analytics") return Boolean(consent && consent.analytics === true);
+        if (normalized === "marketing") return !gpcActive && Boolean(consent && consent.marketing === true);
         return false;
     }
 
     function activateScript(blockedScript) {
         return new Promise(function (resolve) {
             if (blockedScript.getAttribute("data-consent-activated") === "true") {
+                return resolve();
+            }
+
+            if (!blockedScript.parentNode) {
                 return resolve();
             }
 
@@ -340,17 +574,25 @@
                 liveScript.async = false;
             }
 
-            var category = blockedScript.getAttribute("data-consent") || CONFIG.defaultAcCategory;
-            liveScript.setAttribute("data-consent-category", normalizeCategory(category));
+            var normalizedCategory = normalizeCategory(getScriptCategory(blockedScript));
+            liveScript.setAttribute("data-consent-category", normalizedCategory);
             blockedScript.setAttribute("data-consent-activated", "true");
+
+            if (normalizedCategory === "analytics") {
+                hasGrantedOrActivated.analytics = true;
+            } else if (normalizedCategory === "marketing") {
+                hasGrantedOrActivated.marketing = true;
+            }
 
             if (hasSrc) {
                 liveScript.onload = function () {
-                    console.info("[Tracking] Loaded script:", liveScript.src);
+                    logInfo("[Tracking] Loaded script:", liveScript.src);
                     resolve();
                 };
                 liveScript.onerror = function (err) {
-                    console.error("[Tracking] Failed to load script:", liveScript.src, err);
+                    if (typeof console !== "undefined" && typeof console.error === "function") {
+                        console.error("[Tracking] Failed to load script:", liveScript.src, err);
+                    }
                     resolve(); // Resolve anyway so subsequent scripts in queue are not held back
                 };
             }
@@ -359,9 +601,7 @@
                 liveScript.textContent = blockedScript.textContent;
             }
 
-            if (blockedScript.parentNode) {
-                blockedScript.parentNode.insertBefore(liveScript, blockedScript.nextSibling);
-            }
+            blockedScript.parentNode.insertBefore(liveScript, blockedScript.nextSibling);
 
             if (!hasSrc) {
                 resolve();
@@ -370,42 +610,59 @@
     }
 
     async function activatePermittedScripts() {
-        // Wait until Geo-IP check resolves before triggering tracking scripts
-        await geoResolvedPromise;
-
-        if (isGeoBlocked) {
-            console.warn(
-                "[Tracking] Blocked: User country (" + detectedCountry +
-                ") is restricted. Tracking scripts will not load."
-            );
+        // Serialize concurrent runs so sequential script dependencies are preserved
+        if (isActivatingScripts) {
+            pendingScriptActivation = true;
             return;
         }
 
-        // Support both standard data-consent scripts and AC custom code scripts
-        var selector = 'script[type="text/plain"][data-consent], script[type="ac-code"]';
-        var blockedScripts = Array.prototype.slice.call(document.querySelectorAll(selector));
+        isActivatingScripts = true;
 
-        // Load scripts sequentially to respect script dependencies
-        for (var i = 0; i < blockedScripts.length; i++) {
-            var script = blockedScripts[i];
-            if (script.getAttribute("data-consent-activated") === "true") {
-                continue;
-            }
+        try {
+            // Wait until Geo-IP check resolves before activating scripts
+            await geoResolvedPromise;
 
-            // Optional per-script country block override: data-blocked-countries="CN,RU"
-            var scriptSpecificBlocks = script.getAttribute("data-blocked-countries");
-            if (scriptSpecificBlocks) {
-                var blockedList = scriptSpecificBlocks.split(",").map(function (c) { return c.trim().toUpperCase(); });
-                if (detectedCountry && blockedList.indexOf(detectedCountry) !== -1) {
-                    console.info("[Tracking] Tag blocked specifically for country " + detectedCountry + ":", script);
-                    continue;
+            do {
+                pendingScriptActivation = false;
+
+                if (isGeoBlocked) {
+                    logWarn(
+                        "[Tracking] Country (" + detectedCountry +
+                        ") is restricted. Non-essential tracking scripts will not load."
+                    );
                 }
-            }
 
-            var category = script.getAttribute("data-consent") || CONFIG.defaultAcCategory;
-            if (consentAllows(category, currentConsent)) {
-                await activateScript(script);
-            }
+                // Support both standard data-consent scripts and AC custom code scripts
+                var selector = 'script[type="text/plain"][data-consent], script[type="ac-code"]';
+                var blockedScripts = Array.prototype.slice.call(document.querySelectorAll(selector));
+
+                // Load scripts sequentially to respect script dependencies
+                for (var i = 0; i < blockedScripts.length; i++) {
+                    var script = blockedScripts[i];
+                    if (script.getAttribute("data-consent-activated") === "true") {
+                        continue;
+                    }
+
+                    // Optional per-script country block override: data-blocked-countries="CN,RU"
+                    var scriptSpecificBlocks = script.getAttribute("data-blocked-countries");
+                    if (scriptSpecificBlocks) {
+                        var blockedList = scriptSpecificBlocks.split(",").map(function (c) {
+                            return c.trim().toUpperCase();
+                        });
+                        if (detectedCountry && blockedList.indexOf(detectedCountry) !== -1) {
+                            logInfo("[Tracking] Tag blocked specifically for country " + detectedCountry + ":", script);
+                            continue;
+                        }
+                    }
+
+                    var category = getScriptCategory(script);
+                    if (consentAllows(category, currentConsent)) {
+                        await activateScript(script);
+                    }
+                }
+            } while (pendingScriptActivation);
+        } finally {
+            isActivatingScripts = false;
         }
     }
 
@@ -452,30 +709,44 @@
         return Boolean(modal && !modal.hidden);
     }
 
+    function isElementVisible(element) {
+        if (!element || element.hidden || element.getAttribute("aria-hidden") === "true") {
+            return false;
+        }
+        if (typeof window.getComputedStyle === "function") {
+            var style = window.getComputedStyle(element);
+            if (style.display === "none" || style.visibility === "hidden") {
+                return false;
+            }
+        }
+        return true;
+    }
+
     function getFocusableElements() {
         if (!modal) return [];
         return Array.prototype.slice.call(
             modal.querySelectorAll(
                 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
             )
-        ).filter(function (element) {
-            return !element.hidden && element.getAttribute("aria-hidden") !== "true";
-        });
+        ).filter(isElementVisible);
     }
 
     function openSettings(trigger) {
         if (!modal) return;
 
-        previousFocus = trigger || document.activeElement;
+        var alreadyOpen = isModalOpen();
+        if (!alreadyOpen) {
+            previousFocus = trigger || document.activeElement;
+            if (document.body) {
+                originalBodyOverflow = document.body.style.overflow;
+                document.body.style.overflow = "hidden";
+            }
+        }
+
         syncPreferenceInputs();
         setVisible(modal, true);
         if (root) {
             root.classList.add("cookie-modal-open");
-        }
-
-        if (document.body) {
-            originalBodyOverflow = document.body.style.overflow;
-            document.body.style.overflow = "hidden";
         }
 
         var focusable = getFocusableElements();
@@ -503,7 +774,13 @@
             document.body.style.overflow = originalBodyOverflow;
         }
 
-        if (restoreFocus !== false && previousFocus && typeof previousFocus.focus === "function") {
+        var canRestoreFocus =
+            restoreFocus !== false &&
+            previousFocus &&
+            typeof previousFocus.focus === "function" &&
+            (!banner || !banner.hidden || !banner.contains(previousFocus));
+
+        if (canRestoreFocus) {
             previousFocus.focus();
         }
 
@@ -523,14 +800,22 @@
             }
 
             if (category === "analytics") {
-                input.checked = currentConsent.analytics === true;
+                input.checked = !isGeoBlocked && currentConsent.analytics === true;
+                input.disabled = isGeoBlocked || input.dataset.originalDisabled === "true";
+                if (isGeoBlocked) {
+                    input.title = "Analytics is disabled in your region.";
+                } else {
+                    input.removeAttribute("title");
+                }
                 return;
             }
 
             if (category === "marketing") {
-                input.checked = !gpcActive && currentConsent.marketing === true;
-                input.disabled = gpcActive || input.dataset.originalDisabled === "true";
-                if (gpcActive) {
+                input.checked = !isGeoBlocked && !gpcActive && currentConsent.marketing === true;
+                input.disabled = isGeoBlocked || gpcActive || input.dataset.originalDisabled === "true";
+                if (isGeoBlocked) {
+                    input.title = "Advertising and personalization are disabled in your region.";
+                } else if (gpcActive) {
                     input.title = "Advertising and personalization are disabled while your browser's Global Privacy Control signal is active.";
                 } else {
                     input.removeAttribute("title");
@@ -540,37 +825,40 @@
     }
 
     function applyConsent(nextConsent, source) {
-        var previousConsentState = {
-            analytics: currentConsent.analytics === true,
-            marketing: currentConsent.marketing === true
-        };
+        var input = nextConsent && typeof nextConsent === "object" ? nextConsent : {};
 
         var next = {
             functional: true,
-            analytics: nextConsent.analytics === true,
-            marketing: gpcActive ? false : nextConsent.marketing === true
+            analytics: input.analytics === true,
+            marketing: gpcActive ? false : input.marketing === true
         };
 
-        var isRevokingConsent =
-            (previousConsentState.analytics && !next.analytics) ||
-            (previousConsentState.marketing && !next.marketing);
+        var revokingAnalytics = hasGrantedOrActivated.analytics && !next.analytics;
+        var revokingMarketing = hasGrantedOrActivated.marketing && !next.marketing;
+        var needsReload = revokingAnalytics || revokingMarketing;
 
         currentConsent = storeConsent(next, source);
         hasStoredChoice = true;
         syncPreferenceInputs();
         setVisible(banner, false);
-        closeSettings(false);
+        closeSettings(true);
 
-        // Update Consent Mode
+        // Update Consent Mode v2 (if Geo-IP is already resolved)
         updateGtagConsent(currentConsent);
+
+        if (!next.analytics) {
+            clearAnalyticsCookies();
+        }
+
+        // If user revoked a category that was already active/granted, reload cleanly
+        // without starting new scripts right before teardown.
+        if (needsReload) {
+            window.location.reload();
+            return;
+        }
 
         // Fire allowed scripts if not geo-blocked
         activatePermittedScripts();
-
-        // If user revoked consent, reload to cleanly stop active tracking
-        if (isRevokingConsent) {
-            window.location.reload();
-        }
     }
 
     function readInputPreferences() {
@@ -618,8 +906,11 @@
         var closeControl = root.querySelector(".cookie-sttings-close, .cookie-settings-close");
         if (!closeControl) return;
 
-        closeControl.setAttribute("role", "button");
-        closeControl.setAttribute("tabindex", "0");
+        var isNativeButton = closeControl.tagName === "BUTTON";
+        if (!isNativeButton) {
+            closeControl.setAttribute("role", "button");
+            closeControl.setAttribute("tabindex", "0");
+        }
         closeControl.setAttribute("aria-label", "Close cookie preferences");
 
         var svg = closeControl.querySelector("svg");
@@ -628,27 +919,22 @@
             svg.setAttribute("focusable", "false");
         }
 
-        closeControl.addEventListener("click", function () {
+        closeControl.addEventListener("click", function (e) {
+            e.preventDefault();
             closeSettings(true);
         });
 
-        closeControl.addEventListener("keydown", function (event) {
-            if (event.key === "Enter" || event.key === " ") {
-                event.preventDefault();
-                closeSettings(true);
-            }
-        });
+        if (!isNativeButton) {
+            closeControl.addEventListener("keydown", function (event) {
+                if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    closeSettings(true);
+                }
+            });
+        }
     }
 
-    function bindEvents() {
-        var openSettingsButtons = document.querySelectorAll(".open-cookie-settings, .cookie-manage-preferences");
-        Array.prototype.forEach.call(openSettingsButtons, function (btn) {
-            btn.addEventListener("click", function (e) {
-                e.preventDefault();
-                openSettings(btn);
-            });
-        });
-
+    function bindDocumentEvents() {
         var doNotSellButtons = document.querySelectorAll(".do-not-sell-share");
         Array.prototype.forEach.call(doNotSellButtons, function (btn) {
             btn.addEventListener("click", function (e) {
@@ -663,38 +949,51 @@
             });
         });
 
+        var openSettingsButtons = document.querySelectorAll(".open-cookie-settings, .cookie-manage-preferences");
+        Array.prototype.forEach.call(openSettingsButtons, function (btn) {
+            btn.addEventListener("click", function (e) {
+                e.preventDefault();
+                openSettings(btn);
+            });
+        });
+    }
+
+    function bindRootEvents() {
         if (!root) return;
 
-        var acceptAllButton = root.querySelector(".cookie-accept-all");
-        var rejectAllButton = root.querySelector(".cookie-reject-all");
-        var savePreferencesButton = root.querySelector(".save-cookie-preferences");
-        var cancelPreferencesButton = root.querySelector(".cancel-cookie-preferences");
-        var overlay = root.querySelector(".cookie-setting-overlay");
-
-        if (acceptAllButton) {
-            acceptAllButton.addEventListener("click", function () {
+        var acceptAllButtons = root.querySelectorAll(".cookie-accept-all");
+        Array.prototype.forEach.call(acceptAllButtons, function (btn) {
+            btn.addEventListener("click", function (e) {
+                e.preventDefault();
                 applyConsent({ analytics: true, marketing: !gpcActive }, "accept-all");
             });
-        }
+        });
 
-        if (rejectAllButton) {
-            rejectAllButton.addEventListener("click", function () {
+        var rejectAllButtons = root.querySelectorAll(".cookie-reject-all");
+        Array.prototype.forEach.call(rejectAllButtons, function (btn) {
+            btn.addEventListener("click", function (e) {
+                e.preventDefault();
                 applyConsent({ analytics: false, marketing: false }, "reject-all");
             });
-        }
+        });
 
-        if (savePreferencesButton) {
-            savePreferencesButton.addEventListener("click", function () {
+        var savePreferencesButtons = root.querySelectorAll(".save-cookie-preferences");
+        Array.prototype.forEach.call(savePreferencesButtons, function (btn) {
+            btn.addEventListener("click", function (e) {
+                e.preventDefault();
                 applyConsent(readInputPreferences(), "saved-preferences");
             });
-        }
+        });
 
-        if (cancelPreferencesButton) {
-            cancelPreferencesButton.addEventListener("click", function () {
+        var cancelPreferencesButtons = root.querySelectorAll(".cancel-cookie-preferences");
+        Array.prototype.forEach.call(cancelPreferencesButtons, function (btn) {
+            btn.addEventListener("click", function (e) {
+                e.preventDefault();
                 closeSettings(true);
             });
-        }
+        });
 
+        var overlay = root.querySelector(".cookie-setting-overlay");
         if (overlay) {
             overlay.addEventListener("click", function () {
                 closeSettings(true);
@@ -736,36 +1035,43 @@
     // ========================================================================
     function initialize() {
         var savedConsent = getConsentFromStorage();
-        hasStoredChoice = Boolean(savedConsent);
 
         if (savedConsent) {
+            hasStoredChoice = true;
             currentConsent = savedConsent;
             if (gpcActive && currentConsent.marketing) {
                 currentConsent.marketing = false;
                 currentConsent.source = "global-privacy-control";
                 currentConsent = storeConsent(currentConsent, "global-privacy-control");
             }
-        } else {
+        } else if (!hasStoredChoice) {
             currentConsent = createDefaultConsent();
         }
 
-        // Apply consent immediately to Google Consent Mode & trigger permitted scripts
+        // Ensure Consent Mode v2 is synced (deduplicated if already pushed) and activate permitted scripts
         updateGtagConsent(currentConsent);
         activatePermittedScripts();
 
-        // UI Initialization (if banner markup exists on this page)
+        // Bind document-level controls even on pages without the banner markup
         root = document.querySelector(".cookie-consent");
+        modal = root ? root.querySelector(".cookie-settings-modal") : null;
+        bindDocumentEvents();
+
         if (!root) {
             return;
         }
 
         banner = root.querySelector(".cookie-banner");
-        modal = root.querySelector(".cookie-settings-modal");
         settingsOptions = root.querySelector(".cookie-settings-options");
         consentInputs = Array.prototype.slice.call(root.querySelectorAll(".cookie-setting[data-consent]"));
         bannerGpcNote = root.querySelector(".cookie-banner .cookie-gpc-note");
 
         addVisibilityStyles();
+
+        // Keep banner & modal hidden immediately to prevent flash while Geo-IP resolves
+        setVisible(banner, false);
+        setVisible(modal, false);
+
         setUpGpcUI();
 
         if (modal) {
@@ -786,7 +1092,8 @@
         }
 
         bindCloseControl();
-        bindEvents();
+        bindRootEvents();
+        syncPreferenceInputs();
 
         // Determine banner visibility once geo check resolves
         geoResolvedPromise.then(function (geoResult) {
@@ -798,14 +1105,10 @@
 
             if (hasStoredChoice) {
                 setVisible(banner, false);
-                setVisible(modal, false);
             } else {
                 setVisible(banner, true);
-                setVisible(modal, false);
             }
         });
-
-        syncPreferenceInputs();
     }
 
     // ========================================================================
@@ -814,15 +1117,18 @@
     // Start Geo-IP lookup immediately in parallel with HTML parsing
     initializeGeo();
 
-    // Early Google Consent Mode v2 sync if cached preferences exist
+    // Load saved preferences (or opt-out defaults) and initialize Google Consent Mode v2 early
     var earlySavedConsent = getConsentFromStorage();
     if (earlySavedConsent) {
+        hasStoredChoice = true;
         currentConsent = earlySavedConsent;
         if (gpcActive && currentConsent.marketing) {
             currentConsent.marketing = false;
         }
-        updateGtagConsent(currentConsent);
+    } else {
+        currentConsent = createDefaultConsent();
     }
+    initGtagConsentDefault(currentConsent);
 
     // Public API for custom buttons and browser console debugging
     window.SiteCookieConsent = {
@@ -834,8 +1140,8 @@
         getConsent: function () {
             return {
                 functional: true,
-                analytics: currentConsent.analytics === true,
-                marketing: !gpcActive && currentConsent.marketing === true
+                analytics: !isGeoBlocked && currentConsent.analytics === true,
+                marketing: !isGeoBlocked && !gpcActive && currentConsent.marketing === true
             };
         },
         setConsent: function (preferences) {
@@ -855,20 +1161,28 @@
                 CONFIG.blockedCountries = countries.map(function (c) {
                     return String(c).trim().toUpperCase();
                 });
-                if (detectedCountry) {
+                if (geoResolved && detectedCountry) {
+                    var wasBlocked = isGeoBlocked;
                     isGeoBlocked = checkIsCountryBlocked(detectedCountry);
                     updateGtagConsent(currentConsent);
+                    syncPreferenceInputs();
+                    if (wasBlocked && !isGeoBlocked) {
+                        activatePermittedScripts();
+                    }
                 }
             }
+        },
+        setDebug: function (enabled) {
+            debugEnabled = Boolean(enabled);
         },
         reset: function () {
             try {
                 window.localStorage.removeItem(CONFIG.storageKey);
-                // Also remove country cookie so it re-detects
-                document.cookie = CONFIG.geoCookieName + "=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;";
             } catch (error) {
                 // Ignore storage errors
             }
+            deleteCookie(CONFIG.geoCookieName);
+            clearAnalyticsCookies();
             window.location.reload();
         }
     };
