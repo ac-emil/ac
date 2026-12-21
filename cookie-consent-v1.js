@@ -12,6 +12,7 @@
  * 4. Dual Script Selector Support:
  *    - <script type="text/plain" data-consent="functional|analytics|marketing">
  *    - <script type="ac-code"> (legacy Aesthetic Conversion tracking tag)
+ * 5. Hostname Blocking: no analytics/marketing on staging domains (*.webflow.io)
  * ============================================================================
  */
 (function () {
@@ -46,6 +47,11 @@
         // If the Geo API fails completely:
         // false = allow tracking (fail-open), true = block tracking (fail-closed)
         blockOnGeoError: false,
+
+        // Domains where analytics & marketing tracking never activates (e.g. staging).
+        // Each entry matches the domain itself and all its subdomains,
+        // so "webflow.io" blocks "mysite.webflow.io".
+        blockedHostnames: ["webflow.io"],
 
         // Cookie consent storage settings
         storageKey: "site-cookie-consent",
@@ -82,6 +88,7 @@
     // Geo-IP State
     var detectedCountry = null;
     var isGeoBlocked = false;
+    var isHostBlocked = checkIsHostBlocked();
     var geoResolved = false;
     var resolveGeoPromise;
     var geoResolvedPromise = new Promise(function (resolve) {
@@ -323,6 +330,21 @@
         return CONFIG.blockedCountries.indexOf(countryCode) !== -1;
     }
 
+    function checkIsHostBlocked() {
+        try {
+            var host = String(window.location.hostname || "").toLowerCase().replace(/\.$/, "");
+            for (var i = 0; i < CONFIG.blockedHostnames.length; i++) {
+                var blocked = String(CONFIG.blockedHostnames[i]).trim().toLowerCase();
+                if (blocked && (host === blocked || host.slice(-(blocked.length + 1)) === "." + blocked)) {
+                    return true;
+                }
+            }
+        } catch (error) {
+            // Ignore hostname lookup failures
+        }
+        return false;
+    }
+
     function fetchWithTimeout(url, timeoutMs) {
         return new Promise(function (resolve, reject) {
             var didTimeout = false;
@@ -444,8 +466,8 @@
     }
 
     function getEffectiveFlags(consent) {
-        var allowAnalytics = geoResolved && !isGeoBlocked && Boolean(consent && consent.analytics === true);
-        var allowMarketing = geoResolved && !isGeoBlocked && !gpcActive && Boolean(consent && consent.marketing === true);
+        var allowAnalytics = geoResolved && !isGeoBlocked && !isHostBlocked && Boolean(consent && consent.analytics === true);
+        var allowMarketing = geoResolved && !isGeoBlocked && !isHostBlocked && !gpcActive && Boolean(consent && consent.marketing === true);
         return {
             analytics: allowAnalytics,
             marketing: allowMarketing
@@ -538,7 +560,7 @@
     function consentAllows(category, consent) {
         var normalized = normalizeCategory(category);
         if (normalized === "functional") return true;
-        if (isGeoBlocked) return false;
+        if (isGeoBlocked || isHostBlocked) return false;
         if (normalized === "analytics") return Boolean(consent && consent.analytics === true);
         if (normalized === "marketing") return !gpcActive && Boolean(consent && consent.marketing === true);
         return false;
@@ -629,6 +651,12 @@
                     logWarn(
                         "[Tracking] Country (" + detectedCountry +
                         ") is restricted. Non-essential tracking scripts will not load."
+                    );
+                }
+                if (isHostBlocked) {
+                    logWarn(
+                        "[Tracking] Hostname (" + window.location.hostname +
+                        ") is blocked. Non-essential tracking scripts will not load."
                     );
                 }
 
@@ -1140,9 +1168,12 @@
         getConsent: function () {
             return {
                 functional: true,
-                analytics: !isGeoBlocked && currentConsent.analytics === true,
-                marketing: !isGeoBlocked && !gpcActive && currentConsent.marketing === true
+                analytics: !isGeoBlocked && !isHostBlocked && currentConsent.analytics === true,
+                marketing: !isGeoBlocked && !isHostBlocked && !gpcActive && currentConsent.marketing === true
             };
+        },
+        isHostBlocked: function () {
+            return isHostBlocked;
         },
         setConsent: function (preferences) {
             applyConsent(preferences, "api");
